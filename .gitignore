@@ -1,0 +1,24 @@
+# Build outputs & signing keys
+app/build/
+app/assets/torchd
+*.apk
+*.idsig
+*.keystore
+*.jks
+
+# Compiled ELF binaries (build from source with build.ps1)
+torchd
+torch44
+luxmon
+torch_pwm_test
+torch_pwm_sweep
+
+# Local diagnostics & measurement logs
+diag/
+diag_*.sh
+lux-*.log
+lux-*.out
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
