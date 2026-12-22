@@ -4,11 +4,15 @@ import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.CompoundButton;
 import android.widget.FrameLayout;
@@ -19,7 +23,15 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Material 3 Expressive main screen (Seal / Obtainium / Android 15 aesthetic):
@@ -29,17 +41,34 @@ import java.util.Locale;
  */
 public class MainActivity extends Activity implements TorchController.Listener {
 
+    private static final String APP_VERSION = "v1.1.0";
+    private static final String REPO_URL = "https://github.com/Xstars3279/iqoo13-torch-stepless";
+    private static final String RELEASE_API = "https://api.github.com/repos/Xstars3279/iqoo13-torch-stepless/releases/latest";
+
     private M3Theme theme;
     private TorchController ctrl;
+    private final ExecutorService netIo = Executors.newSingleThreadExecutor();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    private ScrollView pageControl, pageMore;
+    private LinearLayout controlRoot, moreRoot, navBar;
+    private FrameLayout navPill0, navPill1;
+    private ImageView navIcon0, navIcon1;
+    private TextView navLabel0, navLabel1;
+    private int currentTab = 0;
 
     private LinearLayout heroCard;
     private TextView tvPercent, tvBadge, tvDetail, tvPowerLabel;
     private FrameLayout powerBtn;
     private ImageView powerIcon;
     private SegmentedSliderView slider;
-    private Switch swLow, swBoost, swPwm, swGamma;
+    private Switch swLow, swBoost, swPwm, swGamma, swPowerOff, swTakeover;
+    private final Button[] moonLedBtns = new Button[5];
     private final Button[] freqBtns = new Button[3];
     private final int[] freqValues = {100, 150, 200};
+    private TextView tvUpdateStatus, tvUpdateSub;
+    private Button btnDownloadUpdate;
+    private String latestDownloadUrl = REPO_URL + "/releases";
     private boolean updatingUi = false;
 
     @Override
@@ -48,9 +77,10 @@ public class MainActivity extends Activity implements TorchController.Listener {
         theme = M3Theme.of(this);
         Window w = getWindow();
         w.setStatusBarColor(theme.bg);
-        w.setNavigationBarColor(theme.bg);
+        w.setNavigationBarColor(theme.surfaceLow);
         if (!theme.isDark) {
-            w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+            w.getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         }
 
         ctrl = TorchController.get(this);
@@ -63,6 +93,7 @@ public class MainActivity extends Activity implements TorchController.Listener {
         super.onResume();
         ctrl.addListener(this);
         ctrl.ensureDaemon();
+        ctrl.syncFromDaemon();
         onStateChanged();
     }
 
@@ -91,13 +122,111 @@ public class MainActivity extends Activity implements TorchController.Listener {
     }
 
     private View buildUi() {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setBackgroundColor(theme.bg);
+
+        FrameLayout contentHost = new FrameLayout(this);
+        pageControl = buildControlPage();
+        pageMore = buildMorePage();
+        pageMore.setVisibility(View.GONE);
+        contentHost.addView(pageControl, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        contentHost.addView(pageMore, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        outer.addView(contentHost, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // M3 Bottom Navigation Bar
+        View divider = new View(this);
+        divider.setBackgroundColor((theme.outline & 0x00FFFFFF) | 0x33000000);
+        outer.addView(divider, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(0.7f)));
+
+        navBar = new LinearLayout(this);
+        navBar.setOrientation(LinearLayout.HORIZONTAL);
+        navBar.setBackgroundColor(theme.surfaceLow);
+        navBar.setPadding(dp(12), dp(8), dp(12), dp(10));
+
+        navBar.addView(buildNavItem(0, Icons.TORCH, "调光"),
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        navBar.addView(buildNavItem(1, Icons.SETTINGS, "更多"),
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        outer.addView(navBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        outer.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int top = insets.getSystemWindowInsetTop();
+                int bot = insets.getSystemWindowInsetBottom();
+                if (controlRoot != null) controlRoot.setPadding(dp(18), dp(14) + top, dp(18), dp(24));
+                if (moreRoot != null) moreRoot.setPadding(dp(18), dp(14) + top, dp(18), dp(24));
+                if (navBar != null) navBar.setPadding(dp(12), dp(8), dp(12), dp(10) + bot);
+                return insets;
+            }
+        });
+        selectTab(0);
+        return outer;
+    }
+
+    private View buildNavItem(final int idx, int iconKind, String label) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER);
+        col.setClickable(true);
+        col.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { selectTab(idx); }
+        });
+
+        FrameLayout pillBox = new FrameLayout(this);
+        ImageView iv = new ImageView(this);
+        pillBox.addView(iv, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+        col.addView(pillBox, new LinearLayout.LayoutParams(dp(64), dp(32)));
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(12);
+        tv.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tLp.topMargin = dp(4);
+        col.addView(tv, tLp);
+
+        if (idx == 0) {
+            navPill0 = pillBox; navIcon0 = iv; navLabel0 = tv;
+        } else {
+            navPill1 = pillBox; navIcon1 = iv; navLabel1 = tv;
+        }
+        return col;
+    }
+
+    private void selectTab(int idx) {
+        currentTab = idx;
+        pageControl.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
+        pageMore.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
+
+        boolean c0 = (idx == 0);
+        navPill0.setBackground(c0 ? pill(theme.secondaryContainer) : null);
+        navIcon0.setImageDrawable(Icons.make(Icons.TORCH, c0 ? theme.onSecondaryContainer : theme.onSurfaceMuted));
+        navLabel0.setTextColor(c0 ? theme.onSurface : theme.onSurfaceMuted);
+        navLabel0.setTypeface(null, c0 ? Typeface.BOLD : Typeface.NORMAL);
+
+        boolean c1 = (idx == 1);
+        navPill1.setBackground(c1 ? pill(theme.secondaryContainer) : null);
+        navIcon1.setImageDrawable(Icons.make(Icons.SETTINGS, c1 ? theme.onSecondaryContainer : theme.onSurfaceMuted));
+        navLabel1.setTextColor(c1 ? theme.onSurface : theme.onSurfaceMuted);
+        navLabel1.setTypeface(null, c1 ? Typeface.BOLD : Typeface.NORMAL);
+    }
+
+    private ScrollView buildControlPage() {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(theme.bg);
         scroll.setFillViewport(true);
 
-        LinearLayout root = new LinearLayout(this);
+        controlRoot = new LinearLayout(this);
+        LinearLayout root = controlRoot;
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(22), dp(18), dp(36));
+        root.setPadding(dp(18), dp(22), dp(18), dp(24));
         scroll.addView(root);
 
         // Top App Bar
@@ -243,6 +372,51 @@ public class MainActivity extends Activity implements TorchController.Listener {
                 }));
         root.addView(gap());
 
+        // Moonlight LED selection (Auto rotate vs fixed LED 0..3)
+        LinearLayout moonLedCard = new LinearLayout(this);
+        moonLedCard.setOrientation(LinearLayout.VERTICAL);
+        moonLedCard.setPadding(dp(16), dp(12), dp(16), dp(14));
+        moonLedCard.setBackground(rRect(theme.surface, 6, 6));
+
+        TextView mTitle = new TextView(this);
+        mTitle.setText("月光点亮灯珠");
+        mTitle.setTextSize(15);
+        mTitle.setTextColor(theme.onSurface);
+        moonLedCard.addView(mTitle);
+
+        TextView mSub = new TextView(this);
+        mSub.setText("自动模式每次开启月光依次轮换四颗灯珠，均衡寿命");
+        mSub.setTextSize(12);
+        mSub.setTextColor(theme.onSurfaceMuted);
+        moonLedCard.addView(mSub);
+
+        LinearLayout mSeg = new LinearLayout(this);
+        mSeg.setOrientation(LinearLayout.HORIZONTAL);
+        mSeg.setPadding(dp(4), dp(4), dp(4), dp(4));
+        mSeg.setBackground(pill(theme.surfaceHigh));
+        LinearLayout.LayoutParams mSegLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+        mSegLp.topMargin = dp(10);
+        String[] ledLabels = {"自动", "#0", "#1", "#2", "#3"};
+        final int[] ledModes = {4, 0, 1, 2, 3};
+        for (int i = 0; i < 5; i++) {
+            final int mode = ledModes[i];
+            Button mb = new Button(this);
+            mb.setAllCaps(false);
+            mb.setStateListAnimator(null);
+            mb.setText(ledLabels[i]);
+            mb.setTextSize(12);
+            mb.setPadding(0, 0, 0, 0);
+            moonLedBtns[i] = mb;
+            mb.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { ctrl.setMoonLedMode(mode); }
+            });
+            mSeg.addView(mb, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+        }
+        moonLedCard.addView(mSeg, mSegLp);
+        root.addView(moonLedCard);
+        root.addView(gap());
+
         swBoost = new Switch(this);
         root.addView(toggleRow(Icons.BOLT, theme.boost, "解锁高亮上限 147%", "右侧扩展 53→78，注意控制时长与发热",
                 swBoost, 6, 6, new CompoundButton.OnCheckedChangeListener() {
@@ -308,8 +482,59 @@ public class MainActivity extends Activity implements TorchController.Listener {
         }
         freqCard.addView(seg, segLp);
         root.addView(freqCard);
+        return scroll;
+    }
 
-        // Section: Tools (Android 15 Grouped Card) - placed BELOW Tuning & Range
+    private ScrollView buildMorePage() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(theme.bg);
+        scroll.setFillViewport(true);
+
+        moreRoot = new LinearLayout(this);
+        LinearLayout root = moreRoot;
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(18), dp(22), dp(18), dp(24));
+        scroll.addView(root);
+
+        TextView title = new TextView(this);
+        title.setText("系统与关于");
+        title.setTextColor(theme.onSurface);
+        title.setTextSize(28);
+        title.setTypeface(null, Typeface.BOLD);
+        title.setLetterSpacing(-0.02f);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tLp.leftMargin = dp(4);
+        tLp.bottomMargin = dp(8);
+        root.addView(title, tLp);
+
+        // Section: System Takeover
+        root.addView(sectionHeader("系统接管"));
+        swTakeover = new Switch(this);
+        root.addView(toggleRow(Icons.SHIELD, theme.primary, "接管系统手电筒",
+                "关闭后立即恢复系统原生控制中心与快捷键，无需重启",
+                swTakeover, 22, 6, new CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(CompoundButton b, boolean c) {
+                        if (!updatingUi) {
+                            ctrl.setTakeoverEnabled(c);
+                            Toast.makeText(MainActivity.this,
+                                    c ? "已开启无级手电系统接管" : "已恢复原生系统手电筒",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                }));
+        root.addView(gap());
+
+        swPowerOff = new Switch(this);
+        root.addView(toggleRow(Icons.POWER, theme.primary, "息屏按电源键关闭",
+                "黑屏状态下按电源键自动关闭手电筒",
+                swPowerOff, 6, 22, new CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(CompoundButton b, boolean c) {
+                        if (!updatingUi) ctrl.setPowerBtnOff(c);
+                    }
+                }));
+
+        // Section: Tools
         root.addView(sectionHeader("工具"));
         root.addView(navRow(Icons.LAB, theme.primary, "灯珠实验室", "单独控制四路 torch_0..3 纯直流输出",
                 22, 6, new Runnable() {
@@ -317,22 +542,185 @@ public class MainActivity extends Activity implements TorchController.Listener {
                 }));
         root.addView(gap());
         root.addView(navRow(Icons.SLIDER, theme.moon, "浮窗调光条预览", "体验控制中心磁贴弹出的底部面板",
-                6, 22, new Runnable() {
+                6, 6, new Runnable() {
                     @Override public void run() { startActivity(new Intent(MainActivity.this, OverlaySliderActivity.class)); }
                 }));
+        root.addView(gap());
+        root.addView(navRow(Icons.REFRESH, theme.ok, "环境与权限检查", "查看 Root / LSPosed 状态并重启系统界面",
+                6, 22, new Runnable() {
+                    @Override public void run() {
+                        Intent i = new Intent(MainActivity.this, SetupActivity.class);
+                        i.putExtra("force", true);
+                        startActivity(i);
+                    }
+                }));
 
-        // Minimal footnote
-        TextView foot = new TextView(this);
-        foot.setText("纯用户态可恢复方案 · 检测到相机或外部手电筒时自动释放控制权");
-        foot.setTextSize(11);
-        foot.setTextColor(theme.onSurfaceMuted);
-        foot.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams ftLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        ftLp.topMargin = dp(20);
-        root.addView(foot, ftLp);
+        // Section: Updates & About
+        root.addView(sectionHeader("更新与关于"));
+        LinearLayout updCard = new LinearLayout(this);
+        updCard.setOrientation(LinearLayout.VERTICAL);
+        updCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        updCard.setBackground(rRect(theme.surface, 22, 6));
+
+        LinearLayout updTop = new LinearLayout(this);
+        updTop.setOrientation(LinearLayout.HORIZONTAL);
+        updTop.setGravity(Gravity.CENTER_VERTICAL);
+        updTop.addView(iconBadge(Icons.DOWNLOAD, theme.primary), new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        LinearLayout uCol = new LinearLayout(this);
+        uCol.setOrientation(LinearLayout.VERTICAL);
+        tvUpdateStatus = new TextView(this);
+        tvUpdateStatus.setText("当前版本 " + APP_VERSION);
+        tvUpdateStatus.setTextSize(15);
+        tvUpdateStatus.setTextColor(theme.onSurface);
+        uCol.addView(tvUpdateStatus);
+        tvUpdateSub = new TextView(this);
+        tvUpdateSub.setText("点击右侧检查 GitHub Releases 最新版本");
+        tvUpdateSub.setTextSize(12);
+        tvUpdateSub.setTextColor(theme.onSurfaceMuted);
+        uCol.addView(tvUpdateSub);
+        LinearLayout.LayoutParams ucLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        ucLp.leftMargin = dp(14);
+        ucLp.rightMargin = dp(8);
+        updTop.addView(uCol, ucLp);
+
+        Button btnCheck = new Button(this);
+        btnCheck.setAllCaps(false);
+        btnCheck.setStateListAnimator(null);
+        btnCheck.setText("检查更新");
+        btnCheck.setTextSize(12);
+        btnCheck.setTextColor(theme.onPrimaryContainer);
+        btnCheck.setBackground(pill(theme.primaryContainer));
+        btnCheck.setPadding(dp(14), 0, dp(14), 0);
+        btnCheck.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { checkUpdates(); }
+        });
+        updTop.addView(btnCheck, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)));
+        updCard.addView(updTop);
+
+        btnDownloadUpdate = new Button(this);
+        btnDownloadUpdate.setAllCaps(false);
+        btnDownloadUpdate.setStateListAnimator(null);
+        btnDownloadUpdate.setText("前往 GitHub 下载新版 APK");
+        btnDownloadUpdate.setTextSize(13);
+        btnDownloadUpdate.setTextColor(theme.onPrimary);
+        btnDownloadUpdate.setBackground(pill(theme.primary));
+        btnDownloadUpdate.setVisibility(View.GONE);
+        btnDownloadUpdate.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openUrl(latestDownloadUrl); }
+        });
+        LinearLayout.LayoutParams dlLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+        dlLp.topMargin = dp(12);
+        updCard.addView(btnDownloadUpdate, dlLp);
+        root.addView(updCard);
+        root.addView(gap());
+
+        root.addView(navRow(Icons.INFO, theme.primary, "GitHub 开源仓库",
+                "Xstars3279/iqoo13-torch-stepless · MIT 协议", 6, 6, new Runnable() {
+                    @Override public void run() { openUrl(REPO_URL); }
+                }));
+        root.addView(gap());
+
+        LinearLayout devCard = new LinearLayout(this);
+        devCard.setOrientation(LinearLayout.VERTICAL);
+        devCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        devCard.setBackground(rRect(theme.surface, 6, 22));
+        TextView devT = new TextView(this);
+        devT.setText("设备与驱动");
+        devT.setTextSize(15);
+        devT.setTextColor(theme.onSurface);
+        devCard.addView(devT);
+        TextView devS = new TextView(this);
+        devS.setText("iQOO 13 (PD2408 / V2408A) · 高通 PM8550 闪光灯驱动\n纯用户态实现，不修改任何系统分区；停用模块或关闭接管即可完全还原");
+        devS.setTextSize(12);
+        devS.setTextColor(theme.onSurfaceMuted);
+        devS.setLineSpacing(dp(3), 1f);
+        devCard.addView(devS);
+        root.addView(devCard);
 
         return scroll;
+    }
+
+    private static int[] parseVer(String v) {
+        int[] res = {0, 0, 0};
+        if (v == null) return res;
+        String clean = v.trim();
+        if (clean.startsWith("v") || clean.startsWith("V")) clean = clean.substring(1);
+        int dash = clean.indexOf('-');
+        if (dash >= 0) clean = clean.substring(0, dash);
+        String[] parts = clean.split("\\.");
+        for (int i = 0; i < Math.min(3, parts.length); i++) {
+            try { res[i] = Integer.parseInt(parts[i].replaceAll("[^0-9]", "")); } catch (Throwable ignored) {}
+        }
+        return res;
+    }
+
+    private static boolean isNewerVersion(String remote, String local) {
+        int[] r = parseVer(remote);
+        int[] l = parseVer(local);
+        for (int i = 0; i < 3; i++) {
+            if (r[i] != l[i]) return r[i] > l[i];
+        }
+        return false;
+    }
+
+    private void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Throwable t) {
+            Toast.makeText(this, "无法打开浏览器", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void checkUpdates() {
+        tvUpdateStatus.setText("正在检查更新...");
+        tvUpdateSub.setText("正在连接 GitHub Releases API");
+        btnDownloadUpdate.setVisibility(View.GONE);
+        netIo.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    HttpURLConnection conn = (HttpURLConnection) new URL(RELEASE_API).openConnection();
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(6000);
+                    conn.setRequestProperty("Accept", "application/vnd.github+json");
+                    conn.setRequestProperty("User-Agent", "TorchStepless-Android");
+                    int code = conn.getResponseCode();
+                    if (code != 200) throw new RuntimeException("HTTP " + code);
+                    BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                    br.close();
+                    JSONObject obj = new JSONObject(sb.toString());
+                    final String tag = obj.optString("tag_name", APP_VERSION);
+                    final String html = obj.optString("html_url", REPO_URL + "/releases");
+                    final String body = obj.optString("body", "").replace("\r", "").trim();
+                    final boolean hasNew = isNewerVersion(tag, APP_VERSION);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            latestDownloadUrl = html;
+                            if (hasNew) {
+                                tvUpdateStatus.setText("发现新版本 " + tag);
+                                tvUpdateSub.setText(body.isEmpty() ? "点击下方按钮前往下载更新" : body);
+                                btnDownloadUpdate.setVisibility(View.VISIBLE);
+                            } else {
+                                tvUpdateStatus.setText("已是最新版本 (" + APP_VERSION + ")");
+                                tvUpdateSub.setText("线上最新版本为 " + tag + "，无需更新");
+                            }
+                        }
+                    });
+                } catch (final Throwable e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            tvUpdateStatus.setText("检查更新失败 (" + APP_VERSION + ")");
+                            tvUpdateSub.setText("请检查网络连接或稍后重试：" + e.getMessage());
+                        }
+                    });
+                }
+            }
+        });
     }
 
     private TextView sectionHeader(String text) {
@@ -450,6 +838,16 @@ public class MainActivity extends Activity implements TorchController.Listener {
             swBoost.setChecked(ctrl.unlockBoost);
             swPwm.setChecked(ctrl.usePwm);
             swGamma.setChecked(ctrl.useGamma);
+            swPowerOff.setChecked(ctrl.powerBtnOff);
+            swTakeover.setChecked(ctrl.takeoverEnabled);
+
+            int[] ledModes = {4, 0, 1, 2, 3};
+            for (int i = 0; i < 5; i++) {
+                boolean active = (ledModes[i] == ctrl.moonLedMode);
+                moonLedBtns[i].setTextColor(active ? theme.onPrimary : theme.onSurfaceMuted);
+                moonLedBtns[i].setTypeface(null, active ? Typeface.BOLD : Typeface.NORMAL);
+                moonLedBtns[i].setBackground(active ? pill(theme.primary) : null);
+            }
 
             if (ctrl.isOn) {
                 powerBtn.setBackground(pill(theme.primary));

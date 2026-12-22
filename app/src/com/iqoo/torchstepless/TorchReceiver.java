@@ -27,6 +27,7 @@ public class TorchReceiver extends BroadcastReceiver {
         }
         final PendingResult pr = goAsync();
         TorchController ctrl = TorchController.get(context);
+        ctrl.ensureDaemon();
         String act = intent.getAction();
         if (ACTION_SYNC.equals(act)) {
             if (intent.hasExtra("freq")) ctrl.setPwmFreqSilent(intent.getIntExtra("freq", ctrl.pwmFreq));
@@ -39,12 +40,20 @@ public class TorchReceiver extends BroadcastReceiver {
                 ctrl.syncFromHook(on, p, moon);
             }
         } else if (ACTION_OFF.equals(act)) {
-            ctrl.syncFromHook(false, ctrl.percent, false);
+            ctrl.setPower(false);
         } else if (ACTION_SET.equals(act)) {
             float p = intent.getFloatExtra("percent", ctrl.percent);
             boolean on = intent.getBooleanExtra("on", true);
             boolean moon = intent.getBooleanExtra("moon", false);
-            ctrl.syncFromHook(on, p, moon);
+            if (!on) {
+                ctrl.setPower(false);
+            } else if (moon) {
+                ctrl.unlockLow = true;
+                ctrl.setPercent(0.5f, true);
+            } else {
+                if (p > TorchController.PCT_MAIN_MAX) ctrl.unlockBoost = true;
+                ctrl.setPercent(p, true);
+            }
         }
         new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
             @Override public void run() {

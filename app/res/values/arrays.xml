@@ -3,6 +3,8 @@
     <string-array name="xposed_scope">
         <item>com.android.systemui</item>
         <item>com.vivo.systemuiplugin</item>
+        <item>android</item>
+        <item>com.vivo.SmartKey</item>
         <item>com.iqoo.torchstepless</item>
     </string-array>
 </resources>

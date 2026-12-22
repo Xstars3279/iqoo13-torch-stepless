@@ -11,10 +11,12 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #define UDP_PORT 47321
+#define CFG_PATH "/data/local/tmp/torch_cfg"
 
 typedef struct {
     int on;
@@ -30,8 +32,75 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static State g_st = {0, {0,0,0,0}, {0,0,0,0}, 0.0, 100.0, 0, 0};
 
+typedef struct {
+    int on;
+    double percent;
+    int moon;
+    int unlockLow;
+    int unlockBoost;
+    int useGamma;
+    int usePwm;
+    int pwmFreq;
+    int powerBtnOff;
+    double savedPct;
+    int takeoverEnabled;
+    int moonLedMode; // 0..3 fixed LED, 4 = auto rotate
+    int moonLedIdx;  // 0..3 current LED index
+} CfgState;
+
+static CfgState g_cfg = {0, 35.0, 0, 0, 0, 1, 1, 150, 1, 35.0, 1, 4, 0};
+
+static void save_cfg_locked(void) {
+    FILE *f = fopen(CFG_PATH, "w");
+    if (!f) return;
+    fprintf(f, "%d %d %d %d %.2f %d %d %d %d %.2f %d %d %d\n",
+            g_cfg.pwmFreq, g_cfg.useGamma, g_cfg.unlockBoost,
+            g_cfg.on, g_cfg.percent, g_cfg.moon,
+            g_cfg.unlockLow, g_cfg.usePwm, g_cfg.powerBtnOff, g_cfg.savedPct,
+            g_cfg.takeoverEnabled, g_cfg.moonLedMode, g_cfg.moonLedIdx);
+    fclose(f);
+    chmod(CFG_PATH, 0666);
+}
+
+static void load_cfg(void) {
+    FILE *f = fopen(CFG_PATH, "r");
+    if (!f) {
+        pthread_mutex_lock(&g_mu);
+        save_cfg_locked();
+        pthread_mutex_unlock(&g_mu);
+        return;
+    }
+    char buf[256];
+    if (fgets(buf, sizeof(buf), f)) {
+        int freq = 150, gamma = 1, boost = 0, on = 0, moon = 0, low = 0, pwm = 1, pwr = 1;
+        int takeover = 1, mMode = 4, mIdx = 0;
+        double pct = 35.0, saved = 35.0;
+        int n = sscanf(buf, "%d %d %d %d %lf %d %d %d %d %lf %d %d %d",
+                       &freq, &gamma, &boost, &on, &pct, &moon, &low, &pwm, &pwr, &saved,
+                       &takeover, &mMode, &mIdx);
+        pthread_mutex_lock(&g_mu);
+        if (n >= 1 && (freq == 100 || freq == 150 || freq == 200)) g_cfg.pwmFreq = freq;
+        if (n >= 2) g_cfg.useGamma = gamma ? 1 : 0;
+        if (n >= 3) g_cfg.unlockBoost = boost ? 1 : 0;
+        if (n >= 5 && pct >= 0.0 && pct <= 147.0) g_cfg.percent = pct;
+        if (n >= 7) g_cfg.unlockLow = low ? 1 : 0;
+        if (n >= 8) g_cfg.usePwm = pwm ? 1 : 0;
+        if (n >= 9) g_cfg.powerBtnOff = pwr ? 1 : 0;
+        if (n >= 10 && saved >= 1.0 && saved <= 147.0) g_cfg.savedPct = saved;
+        if (n >= 11) g_cfg.takeoverEnabled = takeover ? 1 : 0;
+        if (n >= 12 && mMode >= 0 && mMode <= 4) g_cfg.moonLedMode = mMode;
+        if (n >= 13 && mIdx >= 0 && mIdx <= 3) g_cfg.moonLedIdx = mIdx;
+        g_cfg.on = 0;
+        g_cfg.moon = 0;
+        save_cfg_locked();
+        pthread_mutex_unlock(&g_mu);
+    }
+    fclose(f);
+}
+
 static int g_fd_sw = -1;
 static int g_fd_t[4] = {-1, -1, -1, -1};
+static int g_udp_sock = -1;
 static int g_sw_on = -1;
 static int g_cur_t[4] = {-1, -1, -1, -1};
 static int g_cur_mask = 0;
@@ -70,16 +139,6 @@ static void apply_sw(int on) {
         write_fd(g_fd_sw, on);
         g_sw_on = on;
     }
-}
-
-static void apply_vec(const int v[4]) {
-    for (int i = 0; i < 4; i++) {
-        if (g_cur_t[i] != v[i]) {
-            write_fd(g_fd_t[i], v[i]);
-            g_cur_t[i] = v[i];
-        }
-    }
-    g_cur_mask = vec_mask(v);
 }
 
 static void apply_vec_latched(const int v[4]) {
@@ -262,30 +321,80 @@ static int process_line(const char *line, char *reply, size_t rlen) {
     double duty = 0.0, freq = 100.0;
 
     if (strncmp(line, "QUIT", 4) == 0) {
+        if (reply) snprintf(reply, rlen, "OK QUIT\n");
         return 1; // quit
+    } else if (strncmp(line, "PING", 4) == 0) {
+        if (reply) snprintf(reply, rlen, "OK PONG\n");
+    } else if (strncmp(line, "GET", 3) == 0) {
+        pthread_mutex_lock(&g_mu);
+        if (reply) {
+            snprintf(reply, rlen, "STATE %d %.2f %d %d %d %d %d %d %d %.2f %d %d %d\n",
+                     g_cfg.on, g_cfg.percent, g_cfg.moon,
+                     g_cfg.unlockLow, g_cfg.unlockBoost, g_cfg.useGamma,
+                     g_cfg.usePwm, g_cfg.pwmFreq, g_cfg.powerBtnOff, g_cfg.savedPct,
+                     g_cfg.takeoverEnabled, g_cfg.moonLedMode, g_cfg.moonLedIdx);
+        }
+        pthread_mutex_unlock(&g_mu);
+    } else if (strncmp(line, "SYNC", 4) == 0) {
+        int c_on = 0, c_moon = 0, c_low = 0, c_boost = 0, c_gamma = 1, c_pwm = 1, c_freq = 150, c_pwr = 1;
+        int c_take = 1, c_mMode = 4, c_mIdx = 0;
+        double c_pct = 35.0, c_saved = 35.0;
+        int sn = sscanf(line, "SYNC %d %lf %d %d %d %d %d %d %d %lf %d %d %d",
+                        &c_on, &c_pct, &c_moon, &c_low, &c_boost, &c_gamma, &c_pwm, &c_freq, &c_pwr, &c_saved,
+                        &c_take, &c_mMode, &c_mIdx);
+        if (sn >= 9) {
+            pthread_mutex_lock(&g_mu);
+            g_cfg.on = c_on ? 1 : 0;
+            if (c_pct >= 0.0 && c_pct <= 147.0) g_cfg.percent = c_pct;
+            g_cfg.moon = c_moon ? 1 : 0;
+            g_cfg.unlockLow = c_low ? 1 : 0;
+            g_cfg.unlockBoost = c_boost ? 1 : 0;
+            g_cfg.useGamma = c_gamma ? 1 : 0;
+            g_cfg.usePwm = c_pwm ? 1 : 0;
+            if (c_freq == 100 || c_freq == 150 || c_freq == 200) g_cfg.pwmFreq = c_freq;
+            g_cfg.powerBtnOff = c_pwr ? 1 : 0;
+            if (sn >= 10 && c_saved >= 1.0 && c_saved <= 147.0) g_cfg.savedPct = c_saved;
+            if (sn >= 11) g_cfg.takeoverEnabled = c_take ? 1 : 0;
+            if (sn >= 12 && c_mMode >= 0 && c_mMode <= 4) g_cfg.moonLedMode = c_mMode;
+            if (sn >= 13 && c_mIdx >= 0 && c_mIdx <= 3) g_cfg.moonLedIdx = c_mIdx;
+            save_cfg_locked();
+            pthread_mutex_unlock(&g_mu);
+        }
+        if (reply) snprintf(reply, rlen, "OK SYNC\n");
     } else if (strncmp(line, "OFF", 3) == 0) {
         pthread_mutex_lock(&g_mu);
-        g_st.on = 0;
-        g_st.seq++;
-        pthread_cond_broadcast(&g_cv);
+        if (g_st.on != 0) {
+            g_st.on = 0;
+            g_st.seq++;
+            pthread_cond_broadcast(&g_cv);
+        }
+        g_cfg.on = 0;
+        g_cfg.moon = 0;
+        save_cfg_locked();
         pthread_mutex_unlock(&g_mu);
         if (reply) snprintf(reply, rlen, "OK OFF\n");
     } else if (sscanf(line, "SET4 %d %d %d %d %d %d %d %d %d %lf %lf",
                       &on, &l0, &l1, &l2, &l3, &h0, &h1, &h2, &h3, &duty, &freq) >= 10) {
+        int nl[4] = {clamp_int(l0,0,120), clamp_int(l1,0,120), clamp_int(l2,0,120), clamp_int(l3,0,120)};
+        int nh[4] = {clamp_int(h0,0,120), clamp_int(h1,0,120), clamp_int(h2,0,120), clamp_int(h3,0,120)};
+        int non = on ? 1 : 0;
+        double nduty = duty < 0 ? 0 : (duty > 100 ? 100 : duty);
+        double nfreq = freq < 20 ? 20 : (freq > 300 ? 300 : freq);
         pthread_mutex_lock(&g_mu);
-        g_st.on = on ? 1 : 0;
-        g_st.low[0] = clamp_int(l0, 0, 120);
-        g_st.low[1] = clamp_int(l1, 0, 120);
-        g_st.low[2] = clamp_int(l2, 0, 120);
-        g_st.low[3] = clamp_int(l3, 0, 120);
-        g_st.high[0] = clamp_int(h0, 0, 120);
-        g_st.high[1] = clamp_int(h1, 0, 120);
-        g_st.high[2] = clamp_int(h2, 0, 120);
-        g_st.high[3] = clamp_int(h3, 0, 120);
-        g_st.duty = duty < 0 ? 0 : (duty > 100 ? 100 : duty);
-        g_st.freq = freq < 20 ? 20 : (freq > 300 ? 300 : freq);
-        g_st.seq++;
-        pthread_cond_broadcast(&g_cv);
+        if (g_st.on != non || !same_vec(g_st.low, nl) || !same_vec(g_st.high, nh)
+                || g_st.duty != nduty || g_st.freq != nfreq) {
+            g_st.on = non;
+            for (int i = 0; i < 4; i++) { g_st.low[i] = nl[i]; g_st.high[i] = nh[i]; }
+            g_st.duty = nduty;
+            g_st.freq = nfreq;
+            g_st.seq++;
+            pthread_cond_broadcast(&g_cv);
+        }
+        if (!non) {
+            g_cfg.on = 0;
+            g_cfg.moon = 0;
+            save_cfg_locked();
+        }
         pthread_mutex_unlock(&g_mu);
         if (reply) snprintf(reply, rlen, "OK SET4\n");
     } else if (sscanf(line, "SET %d %d %d %lf %lf", &on, &low, &high, &duty, &freq) >= 4) {
@@ -311,6 +420,7 @@ static void *udp_thread(void *arg) {
     (void)arg;
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return NULL;
+    g_udp_sock = s;
     int reuse = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     struct sockaddr_in addr;
@@ -320,24 +430,35 @@ static void *udp_thread(void *arg) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(s);
+        g_udp_sock = -1;
         return NULL;
     }
     char buf[256];
+    char reply[160];
     struct sockaddr_in cli;
     while (1) {
         socklen_t clen = sizeof(cli);
         ssize_t n = recvfrom(s, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&cli, &clen);
         if (n <= 0) continue;
         buf[n] = '\0';
-        int q = process_line(buf, NULL, 0);
-        sendto(s, "OK\n", 3, 0, (struct sockaddr *)&cli, clen);
-        if (q == 1) break;
+        snprintf(reply, sizeof(reply), "OK\n");
+        int q = process_line(buf, reply, sizeof(reply));
+        sendto(s, reply, strlen(reply), 0, (struct sockaddr *)&cli, clen);
+        if (q == 1) {
+            pthread_mutex_lock(&g_mu);
+            g_st.quit = 1;
+            g_st.seq++;
+            pthread_cond_broadcast(&g_cv);
+            pthread_mutex_unlock(&g_mu);
+            break;
+        }
     }
     close(s);
     return NULL;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int daemon_mode = (argc > 1 && strcmp(argv[1], "--daemon") == 0);
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
@@ -354,35 +475,44 @@ int main(void) {
     }
 
     force_off();
+    load_cfg();
 
     pthread_t th, uth;
     if (pthread_create(&th, NULL, worker_thread, NULL) != 0) {
         fprintf(stderr, "ERR pthread_create\n");
         return 1;
     }
-    pthread_create(&uth, NULL, udp_thread, NULL);
-    pthread_detach(uth);
+    if (pthread_create(&uth, NULL, udp_thread, NULL) != 0) {
+        fprintf(stderr, "ERR pthread_create udp\n");
+        return 1;
+    }
 
     printf("READY\n");
     fflush(stdout);
 
-    char line[256], reply[64];
-    while (fgets(line, sizeof(line), stdin) != NULL) {
-        reply[0] = '\0';
-        if (process_line(line, reply, sizeof(reply)) == 1) break;
-        if (reply[0]) {
-            fputs(reply, stdout);
-            fflush(stdout);
+    if (daemon_mode) {
+        pthread_detach(uth);
+        pthread_join(th, NULL);
+    } else {
+        pthread_detach(uth);
+        char line[256], reply[160];
+        while (fgets(line, sizeof(line), stdin) != NULL) {
+            reply[0] = '\0';
+            if (process_line(line, reply, sizeof(reply)) == 1) break;
+            if (reply[0]) {
+                fputs(reply, stdout);
+                fflush(stdout);
+            }
         }
+        pthread_mutex_lock(&g_mu);
+        g_st.quit = 1;
+        g_st.seq++;
+        pthread_cond_broadcast(&g_cv);
+        pthread_mutex_unlock(&g_mu);
+        pthread_join(th, NULL);
     }
 
-    pthread_mutex_lock(&g_mu);
-    g_st.quit = 1;
-    g_st.seq++;
-    pthread_cond_broadcast(&g_cv);
-    pthread_mutex_unlock(&g_mu);
-
-    pthread_join(th, NULL);
+    if (g_udp_sock >= 0) close(g_udp_sock);
     close(g_fd_sw);
     for (int i = 0; i < 4; i++) close(g_fd_t[i]);
     return 0;

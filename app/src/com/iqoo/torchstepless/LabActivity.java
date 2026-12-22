@@ -8,6 +8,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -68,10 +69,18 @@ public class LabActivity extends Activity {
         scroll.setBackgroundColor(theme.bg);
         scroll.setFillViewport(true);
 
-        LinearLayout root = new LinearLayout(this);
+        final LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(18), dp(20), dp(18), dp(34));
         scroll.addView(root);
+        scroll.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                root.setPadding(dp(18), dp(14) + insets.getSystemWindowInsetTop(),
+                        dp(18), dp(24) + insets.getSystemWindowInsetBottom());
+                return insets;
+            }
+        });
 
         // Top bar
         LinearLayout top = new LinearLayout(this);

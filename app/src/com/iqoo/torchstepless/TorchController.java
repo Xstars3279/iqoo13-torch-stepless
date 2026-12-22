@@ -7,13 +7,13 @@ import android.hardware.camera2.CameraManager;
 import android.os.Handler;
 import android.os.Looper;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -29,6 +29,7 @@ public class TorchController {
     private static final String PREFS = "torch_prefs";
     private static final String DAEMON_PATH = "/data/local/tmp/torchd";
     public static final String CFG_FILE = "/data/local/tmp/torch_cfg";
+    private static final int UDP_PORT = 47321;
 
     // Verified static base codes for 4-ch symmetric mode (switch_2 symmetry-en)
     private static final int[] CODES_MAIN  = {7, 8, 13, 18, 23, 28, 33, 38, 43, 48, 53};
@@ -58,23 +59,28 @@ public class TorchController {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<Listener> listeners = new ArrayList<>();
 
-    private Process proc;
-    private BufferedWriter stdin;
+    private DatagramSocket udpSock;
+    private InetAddress loopback;
     private volatile boolean daemonReady = false;
     private volatile boolean starting = false;
     private volatile boolean yieldedToSystem = false;
-    private String lastSentCmd = "";
 
     public boolean isOn = false;
     public float percent = 35.0f;      // 0..147
+    public float savedOnPercent = 35.0f;
     public boolean usePwm = true;
     public boolean useGamma = true;
     public boolean unlockLow = false;
     public boolean unlockBoost = false;
+    public boolean powerBtnOff = true;
+    public boolean takeoverEnabled = true;
+    public int moonLedMode = 4;        // 0..3 fixed LED, 4 = auto-rotate
+    public int moonLedIdx = 0;         // 0..3 active LED index
     public int pwmFreq = 150;          // 100 | 150 | 200
     public String statusText = "连接中...";
     public String detailText = "已关闭";
     public boolean isPwmActive = false;
+    private boolean lastMoonActive = false;
 
     private String torchCameraId = null;
 
@@ -82,10 +88,17 @@ public class TorchController {
         this.appCtx = ctx;
         this.prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         percent = prefs.getFloat("percent", 35.0f);
+        savedOnPercent = prefs.getFloat("savedOnPercent", 35.0f);
         usePwm = prefs.getBoolean("usePwm", true);
         useGamma = prefs.getBoolean("useGamma", true);
         unlockLow = prefs.getBoolean("unlockLow", false);
         unlockBoost = prefs.getBoolean("unlockBoost", false);
+        powerBtnOff = prefs.getBoolean("powerBtnOff", true);
+        takeoverEnabled = prefs.getBoolean("takeoverEnabled", true);
+        moonLedMode = prefs.getInt("moonLedMode", 4);
+        if (moonLedMode < 0 || moonLedMode > 4) moonLedMode = 4;
+        moonLedIdx = prefs.getInt("moonLedIdx", 0);
+        if (moonLedIdx < 0 || moonLedIdx > 3) moonLedIdx = 0;
         pwmFreq = prefs.getInt("pwmFreq", 150);
         if (pwmFreq != 100 && pwmFreq != 150 && pwmFreq != 200) pwmFreq = 150;
         clampPercent();
@@ -121,33 +134,141 @@ public class TorchController {
     }
 
     private void savePrefs() {
+        if (percent >= PCT_MAIN_MIN) savedOnPercent = percent;
         prefs.edit()
                 .putFloat("percent", percent)
+                .putFloat("savedOnPercent", savedOnPercent)
                 .putBoolean("usePwm", usePwm)
                 .putBoolean("useGamma", useGamma)
                 .putBoolean("unlockLow", unlockLow)
                 .putBoolean("unlockBoost", unlockBoost)
+                .putBoolean("powerBtnOff", powerBtnOff)
+                .putBoolean("takeoverEnabled", takeoverEnabled)
+                .putInt("moonLedMode", moonLedMode)
+                .putInt("moonLedIdx", moonLedIdx)
                 .putInt("pwmFreq", pwmFreq)
                 .apply();
         writeSharedCfg();
     }
 
+    private String udpExchange(String msg, int timeoutMs) {
+        try {
+            if (udpSock == null) udpSock = new DatagramSocket();
+            udpSock.setSoTimeout(timeoutMs);
+            if (loopback == null) loopback = InetAddress.getByName("127.0.0.1");
+            byte[] data = (msg + "\n").getBytes(StandardCharsets.UTF_8);
+            udpSock.send(new DatagramPacket(data, data.length, loopback, UDP_PORT));
+            byte[] buf = new byte[256];
+            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+            udpSock.receive(pkt);
+            return new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8).trim();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public void writeSharedCfg() {
-        final int f = pwmFreq;
-        final int g = useGamma ? 1 : 0;
-        final int b = unlockBoost ? 1 : 0;
         final int on = isOn ? 1 : 0;
         final float p = percent;
         final int m = (unlockLow && percent < PCT_MAIN_MIN && isOn) ? 1 : 0;
+        final int low = unlockLow ? 1 : 0;
+        final int boost = unlockBoost ? 1 : 0;
+        final int gamma = useGamma ? 1 : 0;
+        final int pwm = usePwm ? 1 : 0;
+        final int freq = pwmFreq;
+        final int pwr = powerBtnOff ? 1 : 0;
+        final float saved = savedOnPercent >= PCT_MAIN_MIN ? savedOnPercent : 35.0f;
+        final int take = takeoverEnabled ? 1 : 0;
+        final int mMode = moonLedMode;
+        final int mIdx = moonLedIdx;
+        final String syncCmd = String.format(Locale.US, "SYNC %d %.2f %d %d %d %d %d %d %d %.2f %d %d %d",
+                on, p, m, low, boost, gamma, pwm, freq, pwr, saved, take, mMode, mIdx);
         io.execute(new Runnable() {
             @Override
             public void run() {
-                try {
-                    FileOutputStream fos = new FileOutputStream(CFG_FILE);
-                    fos.write(String.format(Locale.US, "%d %d %d %d %.2f %d\n", f, g, b, on, p, m).getBytes());
-                    fos.close();
-                    new File(CFG_FILE).setReadable(true, false);
-                } catch (Throwable ignored) {}
+                udpExchange(syncCmd, 60);
+            }
+        });
+    }
+
+    public void syncFromDaemon() {
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                String resp = udpExchange("GET", 60);
+                if (resp != null && resp.startsWith("STATE ")) {
+                    daemonReady = true;
+                    String[] parts = resp.substring(6).trim().split("\\s+");
+                    if (parts.length >= 10) {
+                        try {
+                            boolean on = Integer.parseInt(parts[0]) != 0;
+                            float p = Float.parseFloat(parts[1]);
+                            boolean moon = Integer.parseInt(parts[2]) != 0;
+                            boolean low = Integer.parseInt(parts[3]) != 0;
+                            boolean boost = Integer.parseInt(parts[4]) != 0;
+                            boolean gamma = Integer.parseInt(parts[5]) != 0;
+                            boolean pwm = Integer.parseInt(parts[6]) != 0;
+                            int freq = Integer.parseInt(parts[7]);
+                            boolean pwr = Integer.parseInt(parts[8]) != 0;
+                            float saved = Float.parseFloat(parts[9]);
+                            if (parts.length >= 11) takeoverEnabled = Integer.parseInt(parts[10]) != 0;
+                            if (parts.length >= 12) {
+                                int mm = Integer.parseInt(parts[11]);
+                                if (mm >= 0 && mm <= 4) moonLedMode = mm;
+                            }
+                            if (parts.length >= 13) {
+                                int mi = Integer.parseInt(parts[12]);
+                                if (mi >= 0 && mi <= 3) moonLedIdx = mi;
+                            }
+                            isOn = on;
+                            unlockLow = low;
+                            unlockBoost = boost;
+                            useGamma = gamma;
+                            usePwm = pwm;
+                            if (freq == 100 || freq == 150 || freq == 200) pwmFreq = freq;
+                            powerBtnOff = pwr;
+                            if (saved >= PCT_MAIN_MIN && saved <= PCT_BOOST_MAX) savedOnPercent = saved;
+                            if (moon && on) {
+                                unlockLow = true;
+                                percent = 0.5f;
+                                lastMoonActive = true;
+                            } else if (p > 0.5f) {
+                                percent = Math.max(PCT_MAIN_MIN, Math.min(PCT_BOOST_MAX, p));
+                                lastMoonActive = false;
+                            } else if (!on) {
+                                percent = Math.max(PCT_MAIN_MIN, Math.min(PCT_BOOST_MAX, savedOnPercent));
+                                lastMoonActive = false;
+                            }
+                            if (!isOn) {
+                                isPwmActive = false;
+                                statusText = "已就绪 · 关灯";
+                                detailText = "已关闭 · 点击按钮或拖动滑块点亮";
+                            } else if (moon) {
+                                isPwmActive = false;
+                                int led = (moonLedMode == 4) ? moonLedIdx : moonLedMode;
+                                statusText = "月光 · torch_" + led;
+                                detailText = String.format(Locale.US, "月光档纯直流 DC · torch_%d=15（约 90 lux）", led);
+                            } else {
+                                statusText = String.format(Locale.US, "同步 · %.0f%%", percent);
+                                detailText = String.format(Locale.US, "控制中心同步 · %.0f%% · %dHz", percent, pwmFreq);
+                            }
+                            prefs.edit()
+                                    .putFloat("percent", percent)
+                                    .putFloat("savedOnPercent", savedOnPercent)
+                                    .putBoolean("usePwm", usePwm)
+                                    .putBoolean("useGamma", useGamma)
+                                    .putBoolean("unlockLow", unlockLow)
+                                    .putBoolean("unlockBoost", unlockBoost)
+                                    .putBoolean("powerBtnOff", powerBtnOff)
+                                    .putBoolean("takeoverEnabled", takeoverEnabled)
+                                    .putInt("moonLedMode", moonLedMode)
+                                    .putInt("moonLedIdx", moonLedIdx)
+                                    .putInt("pwmFreq", pwmFreq)
+                                    .apply();
+                            notifyListeners();
+                        } catch (Throwable ignored) {}
+                    }
+                }
             }
         });
     }
@@ -202,15 +323,25 @@ public class TorchController {
     public boolean isYielded() { return yieldedToSystem; }
 
     public synchronized void ensureDaemon() {
-        if (daemonReady || starting) return;
+        if (starting) return;
         starting = true;
-        statusText = "连接中...";
-        notifyListeners();
+        if (!daemonReady) {
+            statusText = "连接中...";
+            notifyListeners();
+        }
 
         io.execute(new Runnable() {
             @Override
             public void run() {
                 try {
+                    String pong = udpExchange("PING", 45);
+                    if (pong != null && pong.startsWith("OK")) {
+                        daemonReady = true;
+                        starting = false;
+                        syncFromDaemon();
+                        return;
+                    }
+
                     File bin = new File(appCtx.getFilesDir(), "torchd");
                     InputStream in = appCtx.getAssets().open("torchd");
                     FileOutputStream out = new FileOutputStream(bin);
@@ -220,31 +351,32 @@ public class TorchController {
                     in.close();
                     out.close();
 
-                    String cmd = "cp '" + bin.getAbsolutePath() + "' " + DAEMON_PATH
+                    String cmd = "pkill -9 -x torchd 2>/dev/null; cp '" + bin.getAbsolutePath() + "' " + DAEMON_PATH
                             + " && chmod 755 " + DAEMON_PATH
-                            + " && exec " + DAEMON_PATH;
-                    ProcessBuilder pb = new ProcessBuilder("su", "-c", cmd);
-                    pb.redirectErrorStream(true);
-                    proc = pb.start();
-                    stdin = new BufferedWriter(new OutputStreamWriter(proc.getOutputStream()));
-                    BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream()));
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        if (line.contains("READY")) {
+                            + " && setsid " + DAEMON_PATH + " --daemon </dev/null >/data/local/tmp/torchd.log 2>&1 &";
+                    Process p = new ProcessBuilder("su", "-c", cmd).start();
+                    p.waitFor();
+
+                    for (int i = 0; i < 16; i++) {
+                        Thread.sleep(45);
+                        pong = udpExchange("PING", 45);
+                        if (pong != null && pong.startsWith("OK")) {
                             daemonReady = true;
                             starting = false;
                             statusText = isOn ? "已开启" : "已就绪 · 关灯";
-                            lastSentCmd = "";
+                            writeSharedCfg();
                             applyCurrent();
                             notifyListeners();
                             return;
                         }
                     }
                     starting = false;
+                    daemonReady = false;
                     statusText = "Root 未授权";
                     notifyListeners();
                 } catch (Exception e) {
                     starting = false;
+                    daemonReady = false;
                     statusText = "启动失败";
                     detailText = String.valueOf(e.getMessage());
                     notifyListeners();
@@ -365,6 +497,30 @@ public class TorchController {
         if (code == 55) { setPresetPercent(100.0f); return; }
     }
 
+    public void setPowerBtnOff(boolean v) {
+        powerBtnOff = v; savePrefs(); notifyListeners();
+    }
+
+    public void setTakeoverEnabled(boolean v) {
+        takeoverEnabled = v;
+        if (!v && isOn) {
+            isOn = false;
+            lastMoonActive = false;
+            sendCmd("OFF");
+        }
+        savePrefs();
+        notifyListeners();
+    }
+
+    public void setMoonLedMode(int mode) {
+        if (mode < 0 || mode > 4) return;
+        moonLedMode = mode;
+        if (mode < 4) moonLedIdx = mode;
+        savePrefs();
+        if (isOn && unlockLow && percent < PCT_MAIN_MIN) applyCurrent();
+        notifyListeners();
+    }
+
     public void setUsePwm(boolean v) {
         usePwm = v; savePrefs(); applyCurrent(); notifyListeners();
     }
@@ -462,6 +618,7 @@ public class TorchController {
 
     private void applyCurrent() {
         if (!isOn) {
+            lastMoonActive = false;
             isPwmActive = false;
             if (daemonReady && !yieldedToSystem) statusText = "已就绪 · 关灯";
             if (!yieldedToSystem) detailText = "已关闭 · 点击按钮或拖动滑块点亮";
@@ -470,13 +627,23 @@ public class TorchController {
         }
 
         if (percent < PCT_MAIN_MIN && unlockLow) {
-            // Ultra-low moonlight segment: verified latched single LED [15,0,0,0] (~90 lux)
+            if (!lastMoonActive && moonLedMode == 4) {
+                moonLedIdx = (moonLedIdx + 1) % 4;
+                savePrefs();
+            }
+            lastMoonActive = true;
+            int led = (moonLedMode == 4) ? moonLedIdx : moonLedMode;
+            int[] v = {0, 0, 0, 0};
+            v[led] = 15;
             isPwmActive = false;
-            detailText = "月光档纯直流 DC · [15,0,0,0]（单灯最低 · 约 90 lux）";
-            if (daemonReady) statusText = "月光 · DC";
-            sendCmd(String.format(Locale.US, "SET4 1 15 0 0 0 15 0 0 0 0 %d", pwmFreq));
+            detailText = String.format(Locale.US, "月光档纯直流 DC · torch_%d=15（%s · 约 90 lux）",
+                    led, moonLedMode == 4 ? "自动轮换" : "固定单灯");
+            if (daemonReady) statusText = "月光 · torch_" + led;
+            sendCmd(String.format(Locale.US, "SET4 1 %d %d %d %d %d %d %d %d 0 %d",
+                    v[0], v[1], v[2], v[3], v[0], v[1], v[2], v[3], pwmFreq));
             return;
         }
+        lastMoonActive = false;
 
         if (percent > PCT_MAIN_MAX && unlockBoost) {
             double norm = (percent - PCT_MAIN_MAX) / (PCT_BOOST_MAX - PCT_MAIN_MAX);
@@ -493,19 +660,15 @@ public class TorchController {
     private static final int[] CODES_NORMAL_SAFE = CODES_MAIN;
 
     private void sendCmd(final String cmd) {
-        if (cmd.equals(lastSentCmd)) return;
-        lastSentCmd = cmd;
         io.execute(new Runnable() {
             @Override
             public void run() {
-                try {
-                    if (stdin != null && daemonReady) {
-                        stdin.write(cmd);
-                        stdin.write("\n");
-                        stdin.flush();
-                    }
-                } catch (Exception ignored) {
+                String resp = udpExchange(cmd, 60);
+                if (resp != null) {
+                    daemonReady = true;
+                } else {
                     daemonReady = false;
+                    ensureDaemon();
                 }
             }
         });

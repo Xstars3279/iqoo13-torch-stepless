@@ -24,6 +24,9 @@ public final class Icons {
     public static final int REFRESH = 12;
     public static final int BACK = 13;
     public static final int SETTINGS = 14;
+    public static final int SHIELD = 15;
+    public static final int INFO = 16;
+    public static final int DOWNLOAD = 17;
 
     public static Drawable make(final int kind, final int color) {
         return new Drawable() {
@@ -118,6 +121,28 @@ public final class Icons {
                         c.drawArc(new RectF(5f, 5f, 19f, 19f), -40f, 290f, false, p);
                         path.moveTo(15.5f, 3.8f); path.lineTo(19.2f, 6.8f); path.lineTo(15.2f, 9f);
                         c.drawPath(path, p);
+                        break;
+                    case SHIELD:
+                        path.moveTo(12f, 3.2f);
+                        path.lineTo(19f, 6.2f);
+                        path.lineTo(19f, 11.5f);
+                        path.cubicTo(19f, 16.2f, 15.8f, 19.6f, 12f, 21f);
+                        path.cubicTo(8.2f, 19.6f, 5f, 16.2f, 5f, 11.5f);
+                        path.lineTo(5f, 6.2f);
+                        path.close();
+                        c.drawPath(path, p);
+                        break;
+                    case INFO:
+                        c.drawCircle(12f, 12f, 9f, p);
+                        c.drawLine(12f, 11f, 12f, 16.2f, p);
+                        p.setStyle(Paint.Style.FILL);
+                        c.drawCircle(12f, 7.6f, 1.2f, p);
+                        break;
+                    case DOWNLOAD:
+                        c.drawLine(12f, 4f, 12f, 15f, p);
+                        path.moveTo(7.5f, 11f); path.lineTo(12f, 15.5f); path.lineTo(16.5f, 11f);
+                        c.drawPath(path, p);
+                        c.drawLine(5f, 19.5f, 19f, 19.5f, p);
                         break;
                     case BACK:
                         path.moveTo(19f, 12f); path.lineTo(5.5f, 12f);

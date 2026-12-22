@@ -2,6 +2,7 @@ package com.iqoo.torchstepless.xposed;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
@@ -24,6 +25,7 @@ import android.widget.RelativeLayout;
 import android.widget.TextView;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.FileReader;
 import java.lang.reflect.Method;
 import java.net.DatagramPacket;
@@ -31,8 +33,11 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -79,12 +84,17 @@ public class TorchHook implements IXposedHookLoadPackage {
     private static volatile float lastPercent = 0.0f;
     private static volatile float savedOnPercent = 35.0f;
     private static volatile boolean moonActive = false;
+    private static volatile boolean unlockLow = false;
     private static volatile boolean unlockBoost = false;
     private static volatile boolean useGamma = true;
+    private static volatile boolean usePwm = true;
+    private static volatile boolean powerBtnOff = true;
+    private static volatile boolean takeoverEnabled = true;
+    private static volatile int moonLedMode = 4;
+    private static volatile int moonLedIdx = 0;
     private static volatile int freqIdx = 1;
-    private static volatile String lastUdpCmd = "";
     private static volatile long lastWakeMs = 0L;
-    private static volatile long lastSyncMs = 0L;
+    private static volatile long lastLocalWriteMs = 0L;
     private static volatile Object lastTileObj = null;
 
     private static volatile float lastTileScreenX = -1f;
@@ -99,6 +109,8 @@ public class TorchHook implements IXposedHookLoadPackage {
     private static volatile View activeRow = null;
     private static volatile ImageView activeIcon = null;
     private static volatile TextView activeTv = null;
+    private static volatile OriginPillView activePill = null;
+    private static volatile Runnable activeRefresh = null;
 
     private static Method mSetNightMode;
     private static boolean mSetNightModeLookedUp = false;
@@ -136,16 +148,84 @@ public class TorchHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static boolean isNightMode(Context ctx) {
+        if (ctx == null) return true;
+        return (ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private static boolean queryDaemonState() {
+        try {
+            Future<String> fut = UDP_IO.submit(new Callable<String>() {
+                @Override
+                public String call() {
+                    try {
+                        if (udpSock == null) {
+                            udpSock = new DatagramSocket();
+                            udpSock.setSoTimeout(25);
+                        }
+                        if (loopback == null) loopback = InetAddress.getByName("127.0.0.1");
+                        byte[] data = "GET\n".getBytes(StandardCharsets.UTF_8);
+                        udpSock.send(new DatagramPacket(data, data.length, loopback, UDP_PORT));
+                        byte[] buf = new byte[160];
+                        DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                        udpSock.receive(pkt);
+                        return new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8).trim();
+                    } catch (Throwable ignored) {
+                        return null;
+                    }
+                }
+            });
+            String resp = fut.get(35, TimeUnit.MILLISECONDS);
+            if (resp != null && resp.startsWith("STATE ")) {
+                String[] parts = resp.substring(6).trim().split("\\s+");
+                if (parts.length >= 10) {
+                    boolean on = Integer.parseInt(parts[0]) != 0;
+                    float p = Float.parseFloat(parts[1]);
+                    boolean m = Integer.parseInt(parts[2]) != 0;
+                    unlockLow = Integer.parseInt(parts[3]) != 0;
+                    unlockBoost = Integer.parseInt(parts[4]) != 0;
+                    useGamma = Integer.parseInt(parts[5]) != 0;
+                    usePwm = Integer.parseInt(parts[6]) != 0;
+                    int freq = Integer.parseInt(parts[7]);
+                    for (int i = 0; i < FREQS.length; i++) if (FREQS[i] == freq) freqIdx = i;
+                    powerBtnOff = Integer.parseInt(parts[8]) != 0;
+                    float sp = Float.parseFloat(parts[9]);
+                    if (sp >= 1.0f && sp <= 147.0f) savedOnPercent = sp;
+                    if (parts.length >= 11) takeoverEnabled = Integer.parseInt(parts[10]) != 0;
+                    if (parts.length >= 12) {
+                        int mm = Integer.parseInt(parts[11]);
+                        if (mm >= 0 && mm <= 4) moonLedMode = mm;
+                    }
+                    if (parts.length >= 13) {
+                        int mi = Integer.parseInt(parts[12]);
+                        if (mi >= 0 && mi <= 3) moonLedIdx = mi;
+                    }
+                    if (!on) { lastPercent = 0f; moonActive = false; }
+                    else if (m) { moonActive = true; lastPercent = 0f; }
+                    else { moonActive = false; lastPercent = p; }
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     private static void loadConfigFromApp() {
         try {
-            BufferedReader br = new BufferedReader(new FileReader(CFG_FILE));
+            long now = System.currentTimeMillis();
+            if (now - lastLocalWriteMs < 250L) return;
+            if (queryDaemonState()) return;
+            File f = new File(CFG_FILE);
+            if (!f.exists()) return;
+            BufferedReader br = new BufferedReader(new FileReader(f));
             String line = br.readLine();
             br.close();
             if (line == null) return;
             String[] parts = line.trim().split("\\s+");
             if (parts.length >= 1) {
-                int f = Integer.parseInt(parts[0]);
-                for (int i = 0; i < FREQS.length; i++) if (FREQS[i] == f) freqIdx = i;
+                int freq = Integer.parseInt(parts[0]);
+                for (int i = 0; i < FREQS.length; i++) if (FREQS[i] == freq) freqIdx = i;
             }
             if (parts.length >= 2) useGamma = Integer.parseInt(parts[1]) != 0;
             if (parts.length >= 3) unlockBoost = Integer.parseInt(parts[2]) != 0;
@@ -165,28 +245,27 @@ public class TorchHook implements IXposedHookLoadPackage {
                     if (p > 0.5f) savedOnPercent = p;
                 }
             }
+            if (parts.length >= 7) unlockLow = Integer.parseInt(parts[6]) != 0;
+            if (parts.length >= 8) usePwm = Integer.parseInt(parts[7]) != 0;
+            if (parts.length >= 9) powerBtnOff = Integer.parseInt(parts[8]) != 0;
+            if (parts.length >= 10) {
+                float sp = Float.parseFloat(parts[9]);
+                if (sp >= 1.0f && sp <= 147.0f) savedOnPercent = sp;
+            }
+            if (parts.length >= 11) takeoverEnabled = Integer.parseInt(parts[10]) != 0;
+            if (parts.length >= 12) {
+                int mm = Integer.parseInt(parts[11]);
+                if (mm >= 0 && mm <= 4) moonLedMode = mm;
+            }
+            if (parts.length >= 13) {
+                int mi = Integer.parseInt(parts[12]);
+                if (mi >= 0 && mi <= 3) moonLedIdx = mi;
+            }
         } catch (Throwable ignored) {}
     }
 
     private static void syncStateToApp(Context ctx, boolean force) {
-        if (!force) return; // ONLY sync on final gesture/click (prevents queued broadcast storms!)
-        long now = System.currentTimeMillis();
-        if (now <= lastSentTs) now = lastSentTs + 1;
-        lastSentTs = now;
-        lastSyncMs = now;
-        try {
-            Intent i = new Intent(ACT_SYNC);
-            i.setPackage(PKG_APP);
-            i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES | Intent.FLAG_RECEIVER_FOREGROUND);
-            i.putExtra("ts", now);
-            i.putExtra("freq", curFreq());
-            i.putExtra("gamma", useGamma);
-            i.putExtra("boost", unlockBoost);
-            i.putExtra("on", isSteplessOn());
-            i.putExtra("percent", lastPercent);
-            i.putExtra("moon", moonActive);
-            ctx.sendBroadcast(i);
-        } catch (Throwable ignored) {}
+        // State is persisted directly in torchd / torch_cfg; no noisy broadcast needed.
     }
 
     private static float maxPercent() { return unlockBoost ? 147.0f : 100.0f; }
@@ -197,7 +276,12 @@ public class TorchHook implements IXposedHookLoadPackage {
     private static String buildCommand(float percent, boolean moon) {
         int freq = curFreq();
         if (moon) {
-            return String.format(Locale.US, "SET4 1 15 0 0 0 15 0 0 0 0 %d", freq);
+            int led = (moonLedMode == 4) ? moonLedIdx : moonLedMode;
+            if (led < 0 || led > 3) led = 0;
+            int[] v = {0, 0, 0, 0};
+            v[led] = 15;
+            return String.format(Locale.US, "SET4 1 %d %d %d %d %d %d %d %d 0 %d",
+                    v[0], v[1], v[2], v[3], v[0], v[1], v[2], v[3], freq);
         }
         if (percent <= 0.5f) return "OFF";
 
@@ -221,52 +305,79 @@ public class TorchHook implements IXposedHookLoadPackage {
 
         int[] lo = steps[i0];
         int[] hi = steps[i1];
-        int duty = (i0 == i1) ? 0 : (int) (Math.round((frac * 100.0) / 5.0) * 5);
-        if (duty <= 5) { hi = lo; duty = 0; }
-        else if (duty >= 95) { lo = hi; duty = 0; }
+        int duty;
+        if (!usePwm || i0 == i1) {
+            int[] snap = (frac >= 0.5) ? hi : lo;
+            lo = snap;
+            hi = snap;
+            duty = 0;
+        } else {
+            duty = (int) (Math.round((frac * 100.0) / 5.0) * 5);
+            if (duty <= 5) { hi = lo; duty = 0; }
+            else if (duty >= 95) { lo = hi; duty = 0; }
+        }
 
         return String.format(Locale.US, "SET4 1 %d %d %d %d %d %d %d %d %d %d",
                 lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3], duty, freq);
     }
 
+    private static String buildSyncCmd() {
+        return String.format(Locale.US, "SYNC %d %.2f %d %d %d %d %d %d %d %.2f %d %d %d",
+                isSteplessOn() ? 1 : 0,
+                moonActive ? 0.5f : lastPercent,
+                moonActive ? 1 : 0,
+                (unlockLow || moonActive) ? 1 : 0,
+                unlockBoost ? 1 : 0,
+                useGamma ? 1 : 0,
+                usePwm ? 1 : 0,
+                curFreq(),
+                powerBtnOff ? 1 : 0,
+                savedOnPercent >= 1.0f ? savedOnPercent : 35.0f,
+                takeoverEnabled ? 1 : 0,
+                moonLedMode,
+                moonLedIdx);
+    }
+
     private static void sendDirect(final Context ctx, final float percent, final boolean moon, final boolean isOff) {
+        lastLocalWriteMs = System.currentTimeMillis();
         final String cmd = isOff ? "OFF" : buildCommand(percent, moon);
-        if (!cmd.equals(lastUdpCmd)) {
-            lastUdpCmd = cmd;
-            UDP_IO.execute(new Runnable() {
-                @Override
-                public void run() {
-                    boolean acked = false;
-                    try {
-                        if (udpSock == null) {
-                            udpSock = new DatagramSocket();
-                            udpSock.setSoTimeout(35);
-                        }
-                        if (loopback == null) loopback = InetAddress.getByName("127.0.0.1");
-                        byte[] data = (cmd + "\n").getBytes(StandardCharsets.UTF_8);
-                        udpSock.send(new DatagramPacket(data, data.length, loopback, UDP_PORT));
-                        byte[] ackBuf = new byte[16];
-                        udpSock.receive(new DatagramPacket(ackBuf, ackBuf.length));
-                        acked = true;
-                    } catch (Throwable ignored) {}
-                    if (!acked) {
-                        long now = System.currentTimeMillis();
-                        if (now - lastWakeMs > 800) {
-                            lastWakeMs = now;
-                            try {
-                                Intent i = new Intent(isOff ? ACT_OFF : ACT_SET);
-                                i.setPackage(PKG_APP);
-                                i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES | Intent.FLAG_RECEIVER_FOREGROUND);
-                                i.putExtra("percent", percent);
-                                i.putExtra("moon", moon);
-                                i.putExtra("on", !isOff);
-                                ctx.sendBroadcast(i);
-                            } catch (Throwable ignored) {}
-                        }
+        final String syncCmd = buildSyncCmd();
+        UDP_IO.execute(new Runnable() {
+            @Override
+            public void run() {
+                boolean acked = false;
+                try {
+                    if (udpSock == null) {
+                        udpSock = new DatagramSocket();
+                        udpSock.setSoTimeout(35);
+                    }
+                    if (loopback == null) loopback = InetAddress.getByName("127.0.0.1");
+                    byte[] data = (cmd + "\n").getBytes(StandardCharsets.UTF_8);
+                    udpSock.send(new DatagramPacket(data, data.length, loopback, UDP_PORT));
+                    byte[] ackBuf = new byte[64];
+                    udpSock.receive(new DatagramPacket(ackBuf, ackBuf.length));
+                    byte[] sdata = (syncCmd + "\n").getBytes(StandardCharsets.UTF_8);
+                    udpSock.send(new DatagramPacket(sdata, sdata.length, loopback, UDP_PORT));
+                    udpSock.receive(new DatagramPacket(ackBuf, ackBuf.length));
+                    acked = true;
+                } catch (Throwable ignored) {}
+                if (!acked && ctx != null) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastWakeMs > 800) {
+                        lastWakeMs = now;
+                        try {
+                            Intent i = new Intent(isOff ? ACT_OFF : ACT_SET);
+                            i.setPackage(PKG_APP);
+                            i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES | Intent.FLAG_RECEIVER_FOREGROUND);
+                            i.putExtra("percent", percent);
+                            i.putExtra("moon", moon);
+                            i.putExtra("on", !isOff);
+                            ctx.sendBroadcast(i);
+                        } catch (Throwable ignored) {}
                     }
                 }
-            });
-        }
+            }
+        });
         refreshQsTile();
     }
 
@@ -293,6 +404,14 @@ public class TorchHook implements IXposedHookLoadPackage {
             return;
         }
 
+        if ("android".equals(lpparam.packageName)) {
+            hookSystemServer(lpparam.classLoader);
+            return;
+        }
+        if ("com.vivo.SmartKey".equals(lpparam.packageName)) {
+            hookSmartKey(lpparam.classLoader);
+            return;
+        }
         if (!"com.android.systemui".equals(lpparam.packageName)
                 && !"com.vivo.systemuiplugin".equals(lpparam.packageName)) {
             return;
@@ -316,6 +435,84 @@ public class TorchHook implements IXposedHookLoadPackage {
                         }
                     });
         } catch (Throwable ignored) {}
+    }
+
+    private static void hookSystemServer(ClassLoader cl) {
+        try {
+            Class<?> cls = XposedHelpers.findClassIfExists(
+                    "com.android.server.policy.key.VivoFlashlightController", cl);
+            if (cls == null) {
+                XposedBridge.log(TAG + "hookSystemServer: class not found");
+                return;
+            }
+            XposedBridge.log(TAG + "hookSystemServer: hooked VivoFlashlightController");
+            XposedHelpers.findAndHookMethod(cls, "isFlashLightOn", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    loadConfigFromApp();
+                    if (takeoverEnabled && powerBtnOff && isSteplessOn()) {
+                        param.setResult(true);
+                    }
+                }
+            });
+            XposedHelpers.findAndHookMethod(cls, "setFlashLight", boolean.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    boolean enabled = (Boolean) param.args[0];
+                    Context ctx = null;
+                    try { ctx = (Context) XposedHelpers.getObjectField(param.thisObject, "mContext"); } catch (Throwable ignored) {}
+                    loadConfigFromApp();
+                    if (!takeoverEnabled) return;
+                    if (!enabled) {
+                        if (isSteplessOn() && powerBtnOff) {
+                            moonActive = false;
+                            lastPercent = 0f;
+                            sendDirect(ctx, 0f, false, true);
+                            syncStateToApp(ctx, true);
+                            param.setResult(null);
+                        }
+                    } else {
+                        moonActive = false;
+                        lastPercent = savedOnPercent > 0.5f ? savedOnPercent : 35f;
+                        sendDirect(ctx, lastPercent, false, false);
+                        syncStateToApp(ctx, true);
+                        param.setResult(null);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "hookSystemServer err: " + t.getMessage());
+        }
+    }
+
+    private static void hookSmartKey(ClassLoader cl) {
+        try {
+            Class<?> cm = XposedHelpers.findClassIfExists("android.hardware.camera2.CameraManager", cl);
+            if (cm == null) return;
+            XposedHelpers.findAndHookMethod(cm, "setTorchMode", String.class, boolean.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    boolean enabled = (Boolean) param.args[1];
+                    Context ctx = null;
+                    try { ctx = (Context) XposedHelpers.getObjectField(param.thisObject, "mContext"); } catch (Throwable ignored) {}
+                    loadConfigFromApp();
+                    if (!takeoverEnabled) return;
+                    if (enabled && !isSteplessOn()) {
+                        moonActive = false;
+                        lastPercent = savedOnPercent > 0.5f ? savedOnPercent : 35f;
+                        sendDirect(ctx, lastPercent, false, false);
+                    } else {
+                        moonActive = false;
+                        lastPercent = 0f;
+                        sendDirect(ctx, 0f, false, true);
+                    }
+                    syncStateToApp(ctx, true);
+                    param.setResult(null);
+                }
+            });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "hookSmartKey err: " + t.getMessage());
+        }
     }
 
     private static synchronized void tryHook(ClassLoader cl) {
@@ -343,6 +540,7 @@ public class TorchHook implements IXposedHookLoadPackage {
                         Context ctx = (Context) XposedHelpers.getObjectField(param.thisObject, "mContext");
                         if (ctx == null) return;
                         loadConfigFromApp();
+                        if (!takeoverEnabled) return;
                         if (isSteplessOn()) {
                             moonActive = false; lastPercent = 0f;
                             sendDirect(ctx, 0f, false, true);
@@ -365,9 +563,15 @@ public class TorchHook implements IXposedHookLoadPackage {
                 XposedHelpers.findAndHookMethod(tileCls, "handleUpdateState",
                         stateCls, Object.class, new XC_MethodHook() {
                             @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                loadConfigFromApp();
+                            }
+
+                            @Override
                             protected void afterHookedMethod(MethodHookParam param) {
                                 try {
                                     lastTileObj = param.thisObject;
+                                    if (!takeoverEnabled) return;
                                     Object state = param.args[0];
                                     if (state == null) return;
                                     boolean on = isSteplessOn();
@@ -382,19 +586,35 @@ public class TorchHook implements IXposedHookLoadPackage {
 
     private static void hookController(Class<?> ctrlCls) {
         try {
+            XposedHelpers.findAndHookMethod(ctrlCls, "isEnabled", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    loadConfigFromApp();
+                    if (takeoverEnabled) param.setResult(isSteplessOn());
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        try {
             XposedHelpers.findAndHookMethod(ctrlCls, "setFlashlight", boolean.class, new XC_MethodHook() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) {
+                protected void beforeHookedMethod(MethodHookParam param) {
                     try {
                         boolean enabled = (Boolean) param.args[0];
                         Context ctx = (Context) XposedHelpers.getObjectField(param.thisObject, "mContext");
-                        if (ctx == null) return;
+                        loadConfigFromApp();
+                        if (!takeoverEnabled) return;
                         if (!enabled) {
-                            lastPercent = 0f;
                             moonActive = false;
+                            lastPercent = 0f;
                             sendDirect(ctx, 0f, false, true);
-                            syncStateToApp(ctx, true);
+                        } else {
+                            moonActive = false;
+                            lastPercent = savedOnPercent > 0.5f ? savedOnPercent : 35f;
+                            sendDirect(ctx, lastPercent, false, false);
                         }
+                        syncStateToApp(ctx, true);
+                        param.setResult(null);
                     } catch (Throwable ignored) {}
                 }
             });
@@ -567,9 +787,10 @@ public class TorchHook implements IXposedHookLoadPackage {
             float splitY = h - fillH;
 
             // Draw non-overlapping top track and bottom white fill directly against the 100% alpha mask
-            // (avoids SRC_IN double-multiplying white alpha by the track's 0x8C alpha!)
+            // (avoids SRC_IN double-multiplying white alpha by the track's alpha!)
+            boolean night = isNightMode(getContext());
             if (splitY > 0f) {
-                fillPaint.setColor(0x8C0E1B2B); // 55% dark frosted track
+                fillPaint.setColor(night ? 0x8C0E1B2B : 0x4DFFFFFF); // Dark vs Light frosted track
                 c.drawRect(0, 0, w, splitY, fillPaint);
             }
             if (fillH > 0f) {
@@ -671,14 +892,15 @@ public class TorchHook implements IXposedHookLoadPackage {
         });
 
         int size = dp(ctx, 56);
+        boolean night = isNightMode(ctx);
         TextView icon = new TextView(ctx);
         disableNightInvert(icon);
         icon.setText(iconText);
         icon.setTextSize(13);
         icon.setGravity(Gravity.CENTER);
-        icon.setTextColor(active ? 0xFF0E1B2B : 0xFFFFFFFF);
+        icon.setTextColor(active ? 0xFF111318 : 0xFFFFFFFF);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(active ? 0xF2FFFFFF : 0x8C0E1B2B);
+        bg.setColor(active ? 0xF2FFFFFF : (night ? 0x8C0E1B2B : 0x4DFFFFFF));
         bg.setCornerRadius(size * cornerRatio);
         icon.setBackground(bg);
         col.addView(icon, new LinearLayout.LayoutParams(size, size));
@@ -696,8 +918,8 @@ public class TorchHook implements IXposedHookLoadPackage {
         return col;
     }
 
-    private static void syncStockHeader(ImageView icon, TextView tvStatus) {
-        boolean on = isSteplessOn();
+    private static void syncStockHeader(final ImageView icon, TextView tvStatus) {
+        final boolean on = isSteplessOn();
         if (tvStatus != null) {
             disableNightInvert(tvStatus);
             if (!on) tvStatus.setText("手电筒关");
@@ -707,8 +929,30 @@ public class TorchHook implements IXposedHookLoadPackage {
         if (icon != null) {
             disableNightInvert(icon);
             icon.clearColorFilter();
-            icon.setAlpha(on ? 1.0f : 0.50f);
+            icon.setImageAlpha(on ? 255 : 110);
+            icon.setAlpha(on ? 1.0f : 0.43f);
+            icon.post(new Runnable() {
+                @Override public void run() {
+                    boolean curOn = isSteplessOn();
+                    icon.clearColorFilter();
+                    icon.setImageAlpha(curOn ? 255 : 110);
+                    icon.setAlpha(curOn ? 1.0f : 0.43f);
+                }
+            });
         }
+    }
+
+    private static void applyTakeoverVisibility(Object detailRoot) {
+        try {
+            Object flgcObj = XposedHelpers.getObjectField(detailRoot, "mFlgc");
+            Object realObj = XposedHelpers.getObjectField(detailRoot, "mRealDetailView");
+            Object coverObj = XposedHelpers.getObjectField(detailRoot, "mCoverContainer");
+            int stockVis = takeoverEnabled ? View.INVISIBLE : View.VISIBLE;
+            if (flgcObj instanceof View) ((View) flgcObj).setVisibility(stockVis);
+            if (realObj instanceof View) ((View) realObj).setVisibility(stockVis);
+            if (coverObj instanceof View) ((View) coverObj).setVisibility(stockVis);
+            if (activeOverlay != null) activeOverlay.setVisibility(takeoverEnabled ? View.VISIBLE : View.GONE);
+        } catch (Throwable ignored) {}
     }
 
     private static void hookDetailLayout(Class<?> detailCls) {
@@ -718,7 +962,9 @@ public class TorchHook implements IXposedHookLoadPackage {
                 XposedHelpers.findAndHookMethod(detailCls, mName, new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        syncStockHeader(activeIcon, activeTv);
+                        loadConfigFromApp();
+                        applyTakeoverVisibility(param.thisObject);
+                        if (takeoverEnabled) syncStockHeader(activeIcon, activeTv);
                     }
                 });
             } catch (Throwable ignored) {}
@@ -731,8 +977,14 @@ public class TorchHook implements IXposedHookLoadPackage {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
-                            captureTileOrigin(param.thisObject);
                             loadConfigFromApp();
+                            applyTakeoverVisibility(param.thisObject);
+                            if (!takeoverEnabled) return;
+                            captureTileOrigin(param.thisObject);
+                            if (activePill != null) {
+                                activePill.setPercent(moonActive ? 3f : lastPercent);
+                            }
+                            if (activeRefresh != null) activeRefresh.run();
                             syncStockHeader(activeIcon, activeTv);
                             playEnterAnim(((View) param.thisObject).getContext());
                         } catch (Throwable ignored) {}
@@ -747,6 +999,7 @@ public class TorchHook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     try {
+                        if (!takeoverEnabled) return;
                         captureTileOrigin(param.thisObject);
                         playExitAnim(((View) param.thisObject).getContext());
                     } catch (Throwable ignored) {}
@@ -779,14 +1032,11 @@ public class TorchHook implements IXposedHookLoadPackage {
 
                         final float cornerRatio = readSystemCornerRatio(root);
 
-                        flgc.setVisibility(View.INVISIBLE);
-                        if (realObj instanceof View) ((View) realObj).setVisibility(View.INVISIBLE);
-                        if (coverObj instanceof View) ((View) coverObj).setVisibility(View.INVISIBLE);
-
                         final RelativeLayout overlay = new RelativeLayout(ctx);
                         overlay.setTag("torch_stepless_full");
                         overlay.setClipChildren(false);
                         overlay.setClipToPadding(false);
+                        overlay.setVisibility(takeoverEnabled ? View.VISIBLE : View.GONE);
                         disableNightInvert(overlay);
 
                         final OriginPillView bar = new OriginPillView(ctx, moonActive ? 3f : lastPercent, cornerRatio);
@@ -807,6 +1057,7 @@ public class TorchHook implements IXposedHookLoadPackage {
 
                         activeOverlay = overlay;
                         activeBar = bar;
+                        activePill = bar;
                         activeRow = bottomRow;
 
                         final Runnable[] refresh = new Runnable[1];
@@ -822,6 +1073,7 @@ public class TorchHook implements IXposedHookLoadPackage {
                                     @Override public void run() {
                                         moonActive = !moonActive;
                                         if (moonActive) {
+                                            if (moonLedMode == 4) moonLedIdx = (moonLedIdx + 1) % 4;
                                             lastPercent = 0f;
                                             bar.setPercent(3f);
                                             sendDirect(ctx, 0f, true, false);
@@ -865,6 +1117,8 @@ public class TorchHook implements IXposedHookLoadPackage {
                                 }), lp);
                             }
                         };
+                        activeRefresh = refresh[0];
+                        applyTakeoverVisibility(root);
                         refresh[0].run();
 
                         if (stockIcon != null) {
@@ -872,6 +1126,7 @@ public class TorchHook implements IXposedHookLoadPackage {
                             stockIcon.setOnClickListener(new View.OnClickListener() {
                                 @Override
                                 public void onClick(View v) {
+                                    if (!takeoverEnabled) return;
                                     if (isSteplessOn()) {
                                         moonActive = false; lastPercent = 0f;
                                         bar.setPercent(0f);

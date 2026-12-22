@@ -40,7 +40,9 @@ if ($LASTEXITCODE -ne 0) { throw "javac app failed" }
 
 Write-Host "[5/6] Dexing & signing..."
 $classFiles = Get-ChildItem -Recurse "app\build\classes" -Filter "*.class" | Select-Object -ExpandProperty FullName
-& "$bt\d8.bat" --lib $jar --output "app\build\dex" $classFiles
+& "$jbr\jar.exe" -cf "app\build\classes.jar" -C "app\build\classes" .
+if ($LASTEXITCODE -ne 0) { throw "jar classes failed" }
+& "$bt\d8.bat" --lib $jar --output "app\build\dex" "app\build\classes.jar"
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
 Copy-Item -Force "app\build\unaligned.apk" "app\build\withdex.apk"

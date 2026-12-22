@@ -11,6 +11,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -87,10 +88,18 @@ public class SetupActivity extends Activity {
         scroll.setBackgroundColor(theme.bg);
         scroll.setFillViewport(true);
 
-        LinearLayout root = new LinearLayout(this);
+        final LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(20), dp(48), dp(20), dp(30));
         scroll.addView(root);
+        scroll.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                root.setPadding(dp(20), dp(28) + insets.getSystemWindowInsetTop(),
+                        dp(20), dp(24) + insets.getSystemWindowInsetBottom());
+                return insets;
+            }
+        });
 
         // Hero vector emblem
         FrameLayout emblem = new FrameLayout(this);
@@ -147,7 +156,7 @@ public class SetupActivity extends Activity {
 
         // Grouped card 2: LSPosed
         View[] xOut = new View[4];
-        root.addView(statusCard("LSPosed 模块", "启用后勾选「系统界面」与「无级手电」", 6, 22, xOut));
+        root.addView(statusCard("LSPosed 模块", "启用后勾选「系统界面」「系统框架」「快捷启动」「无级手电」", 6, 22, xOut));
         badgeXposed = (FrameLayout) xOut[0];
         ivXposed = (ImageView) xOut[1];
         tvXposedStatus = (TextView) xOut[2];
