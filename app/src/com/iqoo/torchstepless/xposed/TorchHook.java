@@ -116,7 +116,9 @@ public class TorchHook implements IXposedHookLoadPackage {
     private static boolean mSetNightModeLookedUp = false;
 
     private static final ExecutorService UDP_IO = Executors.newSingleThreadExecutor();
+    private static final ExecutorService QUERY_IO = Executors.newSingleThreadExecutor();
     private static DatagramSocket udpSock;
+    private static DatagramSocket querySock;
     private static InetAddress loopback;
 
     private static int[][] buildHalfSteps(int[] codes) {
@@ -156,20 +158,20 @@ public class TorchHook implements IXposedHookLoadPackage {
 
     private static boolean queryDaemonState() {
         try {
-            Future<String> fut = UDP_IO.submit(new Callable<String>() {
+            Future<String> fut = QUERY_IO.submit(new Callable<String>() {
                 @Override
                 public String call() {
                     try {
-                        if (udpSock == null) {
-                            udpSock = new DatagramSocket();
-                            udpSock.setSoTimeout(25);
+                        if (querySock == null) {
+                            querySock = new DatagramSocket();
+                            querySock.setSoTimeout(25);
                         }
                         if (loopback == null) loopback = InetAddress.getByName("127.0.0.1");
                         byte[] data = "GET\n".getBytes(StandardCharsets.UTF_8);
-                        udpSock.send(new DatagramPacket(data, data.length, loopback, UDP_PORT));
+                        querySock.send(new DatagramPacket(data, data.length, loopback, UDP_PORT));
                         byte[] buf = new byte[160];
                         DatagramPacket pkt = new DatagramPacket(buf, buf.length);
-                        udpSock.receive(pkt);
+                        querySock.receive(pkt);
                         return new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8).trim();
                     } catch (Throwable ignored) {
                         return null;
@@ -532,6 +534,18 @@ public class TorchHook implements IXposedHookLoadPackage {
 
     private static void hookTile(Class<?> tileCls) {
         try {
+            XposedHelpers.findAndHookMethod(tileCls, "getLongClickIntent", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    loadConfigFromApp();
+                    if (takeoverEnabled) {
+                        try { param.thisObject.getClass().getField("mForbid").setBoolean(param.thisObject, false); } catch (Throwable ignored) {}
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        try {
             XposedHelpers.findAndHookMethod(tileCls, "handleClick", View.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
@@ -585,6 +599,16 @@ public class TorchHook implements IXposedHookLoadPackage {
     }
 
     private static void hookController(Class<?> ctrlCls) {
+        try {
+            XposedHelpers.findAndHookMethod(ctrlCls, "supportFlashlightLevelAdjust", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    loadConfigFromApp();
+                    if (takeoverEnabled) param.setResult(true);
+                }
+            });
+        } catch (Throwable ignored) {}
+
         try {
             XposedHelpers.findAndHookMethod(ctrlCls, "isEnabled", new XC_MethodHook() {
                 @Override
